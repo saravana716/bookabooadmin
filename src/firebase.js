@@ -21,7 +21,8 @@ import {
   orderBy, 
   onSnapshot,
   serverTimestamp,
-  collectionGroup
+  collectionGroup,
+  writeBatch
 } from 'firebase/firestore';
 import { 
   getStorage, 
@@ -65,6 +66,7 @@ export {
   orderBy,
   onSnapshot,
   serverTimestamp,
+  writeBatch,
   ref,
   uploadBytes,
   getDownloadURL

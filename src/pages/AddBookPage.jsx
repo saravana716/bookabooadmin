@@ -1,12 +1,23 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { BookOpen, Upload, FileText, ArrowLeft, Loader2, Image as ImageIcon, Sparkles, Code, Plus, Trash2, Edit3, CheckCircle2, Gamepad2 } from 'lucide-react';
-import { storage, ref, uploadBytes, getDownloadURL, db, addDoc, updateDoc, doc, collection, setDoc, serverTimestamp } from '../firebase';
-import { extractChaptersFromPDF } from '../utils/pdfExtractor';
+import React, { useState, useRef } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import {
+  BookOpen, Upload, FileText, ArrowLeft, Loader2, Image as ImageIcon,
+  Sparkles, Code, Plus, Trash2, CheckCircle2, Gamepad2,
+  AlertTriangle, Copy, Download, RefreshCw, Wrench, Check, Languages
+} from 'lucide-react';
+import {
+  storage, ref, uploadBytes, getDownloadURL,
+  db, addDoc, updateDoc, doc, collection, serverTimestamp
+} from '../firebase';
+import { extractDocumentToBookJson, normalizeChaptersArray } from '../utils/docExtractor';
+import { detectBookLanguage, detectTextEncoding } from '../utils/tamilEncoding';
+import { estimateJsonUtf8Bytes, fetchBookChapters, syncBookChaptersSubcollection } from '../utils/chapterStorage';
 import { generateAutoQuiz, generateAutoWords } from '../utils/gameGenerator';
 
 export default function AddBookPage({ categories = [], authors = [], editingBook, onSaveComplete }) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const jsonFileInputRef = useRef(null);
   const [bookForm, setBookForm] = useState({
     title: editingBook?.title || '',
     author: editingBook?.author || (authors[0]?.name || 'Morgan Housel'),
@@ -14,13 +25,24 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
     price: editingBook?.price || '20',
     description: editingBook?.description || '',
     status: editingBook?.status || 'Active',
+    language: editingBook?.language || 'auto',
     cover: editingBook?.cover || '',
     pdfUrl: editingBook?.pdfUrl || ''
   });
 
   const [coverFile, setCoverFile] = useState(null);
   const [pdfFile, setPdfFile] = useState(null);
+  const [uploadedDoc, setUploadedDoc] = useState(null); // { buffer, name } for re-extraction
+  const [docEncoding, setDocEncoding] = useState('auto'); // 'auto' | 'unicode' | 'bamini' | 'tscii' | 'tab'
+  const [extractionMeta, setExtractionMeta] = useState(null);
+  const [extractError, setExtractError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  // JSON preview / editor state
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [jsonEditMode, setJsonEditMode] = useState(false);
+  const [jsonDraft, setJsonDraft] = useState('');
+  const [jsonError, setJsonError] = useState('');
 
   // Chapter & Text JSON state for dynamic mobile reading
   const [chapters, setChapters] = useState(() => {
@@ -32,7 +54,10 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
     ];
   });
   const [extractingPdf, setExtractingPdf] = useState(false);
-  const [activeTab, setActiveTab] = useState('details'); // 'details' | 'chapters' | 'games' | 'json'
+  const [activeTab, setActiveTab] = useState(() => {
+    const initialTab = searchParams.get('tab');
+    return ['details', 'chapters', 'games', 'json'].includes(initialTab) ? initialTab : 'details';
+  }); // 'details' | 'chapters' | 'games' | 'json'
 
   // Interactive Games state for this book
   const [bookQuizzes, setBookQuizzes] = useState(editingBook?.quizzes || [
@@ -52,10 +77,23 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
     }
   ]);
 
-  // Fetch chapters & games if editing existing book
+  // Sync state if editingBook changes (including loading subcollection chapters for >1MB books)
   React.useEffect(() => {
-    if (editingBook?.chapters && editingBook.chapters.length > 0) {
-      setChapters(editingBook.chapters);
+    let cancelled = false;
+    if (editingBook) {
+      setBookForm(prev => ({
+        ...prev,
+        language: editingBook.language || 'auto'
+      }));
+      if (editingBook.chapters && editingBook.chapters.length > 0) {
+        setChapters(editingBook.chapters);
+      } else if (editingBook.id && (editingBook.chaptersStoredInSubcollection || editingBook.totalChapters > 0)) {
+        fetchBookChapters(editingBook)
+          .then(loaded => {
+            if (!cancelled && loaded.length > 0) setChapters(loaded);
+          })
+          .catch(err => console.warn('Could not load chapters subcollection:', err));
+      }
     }
     if (editingBook?.quizzes && editingBook.quizzes.length > 0) {
       setBookQuizzes(editingBook.quizzes);
@@ -63,41 +101,113 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
     if (editingBook?.words && editingBook.words.length > 0) {
       setBookWords(editingBook.words);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [editingBook]);
 
-  // Handles PDF file upload & automatic text + game extraction
-  const handlePdfChange = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    if (file.size > 50 * 1024 * 1024) {
-      alert('⚠️ PDF file size exceeds 50MB limit.');
-      e.target.value = '';
-      setPdfFile(null);
-      return;
-    }
-
-    setPdfFile(file);
+  const runExtraction = async (arrayBuffer, fileName, encodingOverride = docEncoding) => {
     setExtractingPdf(true);
-
+    setExtractError('');
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const extractedChapters = await extractChaptersFromPDF(arrayBuffer);
-      if (extractedChapters && extractedChapters.length > 0) {
+      const result = await extractDocumentToBookJson(arrayBuffer, fileName, {
+        encoding: encodingOverride
+      });
+
+      const extractedChapters = result.chapters || [];
+      if (extractedChapters.length > 0) {
         setChapters(extractedChapters);
-        console.log('Successfully extracted chapters:', extractedChapters);
+      }
+      setExtractionMeta(result.metadata || null);
+
+      if (result.metadata?.language?.code || result.importedTitle || result.importedAuthor) {
+        setBookForm(prev => ({
+          ...prev,
+          title: prev.title || result.importedTitle || prev.title,
+          author: result.importedAuthor || prev.author,
+          category: result.importedCategory || prev.category,
+          price: result.importedPrice || prev.price,
+          cover: prev.cover || result.importedCover || prev.cover,
+          pdfUrl: prev.pdfUrl || result.importedPdfUrl || prev.pdfUrl,
+          description: prev.description || result.importedDescription || prev.description,
+          language: result.importedLanguage || result.metadata?.language?.code || prev.language
+        }));
       }
 
-      // Automatically generate book quiz & word games directly from extracted chapters and book info
-      const fullText = (extractedChapters || []).map(ch => (Array.isArray(ch.content) ? ch.content.join(' ') : String(ch.content || ''))).join(' ');
-      const autoQ = generateAutoQuiz(bookQuizzes, bookForm.title || file.name.replace('.pdf', ''), bookForm.author || '', 4);
-      const autoW = generateAutoWords(bookWords, fullText, 4);
-      setBookQuizzes(autoQ);
-      setBookWords(autoW);
+      if (result.importedQuizzes && result.importedQuizzes.length > 0) {
+        setBookQuizzes(result.importedQuizzes);
+      }
+      if (result.importedWords && result.importedWords.length > 0) {
+        setBookWords(result.importedWords);
+      }
+
+      // Generate contextual book quiz & word games from extracted chapters if JSON didn't provide them
+      const fullText = extractedChapters
+        .map(ch => (Array.isArray(ch.content) ? ch.content.join(' ') : String(ch.content || '')))
+        .join(' ');
+      const baseTitle = bookForm.title || result.importedTitle || fileName.replace(/\.[^.]+$/, '');
+      if (!result.importedQuizzes || result.importedQuizzes.length === 0) {
+        const autoQ = generateAutoQuiz([], baseTitle, bookForm.author || result.importedAuthor || '', 4, fullText);
+        if (autoQ.length > 0) setBookQuizzes(autoQ);
+      }
+      if (!result.importedWords || result.importedWords.length === 0) {
+        const autoW = generateAutoWords([], fullText, 4);
+        if (autoW.length > 0) setBookWords(autoW);
+      }
     } catch (err) {
-      console.warn('PDF text extraction error:', err);
+      console.warn('Document extraction error:', err);
+      setExtractError(err?.message || 'Failed to extract document text.');
     } finally {
       setExtractingPdf(false);
     }
+  };
+
+  // Handles any Document upload (.pdf, .epub, .docx, .html, .rtf, .txt, .md, .json)
+  const processUploadedFile = async (file, inputEl = null) => {
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      alert('⚠️ File size exceeds 50MB limit.');
+      if (inputEl) inputEl.value = '';
+      setPdfFile(null);
+      setUploadedDoc(null);
+      return;
+    }
+
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    setPdfFile(isPdf ? file : null);
+
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      setUploadedDoc({ buffer: arrayBuffer, name: file.name, size: file.size });
+      await runExtraction(arrayBuffer, file.name, docEncoding);
+    } catch (err) {
+      setExtractError(err?.message || 'Unable to read uploaded file.');
+    }
+  };
+
+  const handleDocumentChange = async (e) => {
+    const file = e.target.files?.[0];
+    await processUploadedFile(file, e.target);
+  };
+
+  const handleRepairExistingChapters = (encodingOverride = docEncoding) => {
+    const repaired = normalizeChaptersArray(chapters, encodingOverride);
+    setChapters(repaired);
+    const fullText = repaired.map(ch => `${ch.title} ${(ch.content || []).join(' ')}`).join(' ');
+    const lang = detectBookLanguage(fullText);
+    setBookForm(prev => ({ ...prev, language: lang.code }));
+    setExtractionMeta(prev => ({
+      ...(prev || {}),
+      language: lang,
+      encoding: encodingOverride === 'auto' ? 'unicode' : encodingOverride,
+      totalPages: repaired.length,
+      textPages: repaired.length,
+      emptyPages: 0,
+      totalParagraphs: repaired.reduce((sum, ch) => sum + (ch.content?.length || 0), 0),
+      totalWords: fullText.trim() ? fullText.trim().split(/\s+/).length : 0,
+      jsonBytes: new TextEncoder().encode(JSON.stringify(repaired)).length,
+      warnings: []
+    }));
   };
 
   const handleSaveBook = async (e) => {
@@ -152,7 +262,10 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
       }
 
       // Check for duplicate words inside bookWords
-      const wordNames = bookWords.map(w => (w.word || '').replace(/\s+/g, '').toUpperCase().trim()).filter(Boolean);
+      const wordNames = bookWords.map(w => {
+        const raw = (w.word || '').replace(/\s+/g, '').trim().normalize('NFC');
+        return /^[A-Za-z]+$/.test(raw) ? raw.toUpperCase() : raw;
+      }).filter(Boolean);
       const duplicateWord = wordNames.find((item, index) => wordNames.indexOf(item) !== index);
       if (duplicateWord) {
         alert(`⚠️ Duplicate Word in Game List!\nThe target word "${duplicateWord}" is listed more than once. Each target word must be unique.`);
@@ -169,28 +282,60 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
         return;
       }
 
-      // Format clean chapters
-      const sanitizedChapters = chapters.map((ch, idx) => ({
-        id: ch.id || `chapter_${idx + 1}`,
-        title: ch.title || `Chapter ${idx + 1}`,
-        content: Array.isArray(ch.content) ? ch.content : String(ch.content).split('\n\n').filter(Boolean)
-      }));
+      // Format & normalize clean UTF-8 chapters JSON (NFC normalized, auto-converts legacy Tamil if present)
+      const sanitizedChapters = normalizeChaptersArray(chapters, docEncoding);
+      const fullBookText = sanitizedChapters.map(ch => `${ch.title} ${ch.content.join(' ')}`).join(' ');
+      const detectedLang = detectBookLanguage(fullBookText);
+      const finalLanguage = bookForm.language && bookForm.language !== 'auto' ? bookForm.language : detectedLang.code;
 
       const bookData = {
-        title: bookForm.title,
-        author: bookForm.author,
+        title: bookForm.title.normalize('NFC'),
+        author: bookForm.author.normalize('NFC'),
         category: bookForm.category,
+        language: finalLanguage,
         price: Number(bookForm.price),
-        description: bookForm.description || '',
+        description: (bookForm.description || '').normalize('NFC'),
         status: bookForm.status || 'Active',
         cover: coverUrl,
         pdfUrl: pdfUrl,
-        chapters: sanitizedChapters, // Clean JSON Chapter Array stored in book doc
+        chapters: sanitizedChapters, // Clean JSON Chapter Array stored in book doc when under Firestore 1MB limit
+        totalChapters: sanitizedChapters.length,
+        chaptersStoredInSubcollection: false,
         quizzes: bookQuizzes, // Book Quiz Questions
         words: bookWords, // Word Scramble Puzzles
         hasTextJson: sanitizedChapters.length > 0,
         updatedAt: serverTimestamp()
       };
+
+      // Firestore enforces a strict 1,048,576-byte limit per document (including internal field/protobuf overhead).
+      // Large Tamil Unicode books (> ~880 KB JSON) must store chapters in the `books/{id}/chapters` subcollection.
+      const estimatedBytes = estimateJsonUtf8Bytes(bookData);
+      const mustOffloadChapters = estimatedBytes > 880000;
+
+      if (mustOffloadChapters) {
+        bookData.chapters = [];
+        bookData.chaptersStoredInSubcollection = true;
+
+        // Also try uploading full JSON to Firebase Storage as a fast single-fetch bundle if Storage rules permit
+        try {
+          const jsonBlob = new Blob([JSON.stringify(sanitizedChapters)], { type: 'application/json;charset=utf-8' });
+          const jsonRef = ref(storage, `books_json/${editingBook?.id || Date.now()}_chapters.json`);
+          const jsonSnap = await uploadBytes(jsonRef, jsonBlob);
+          bookData.chaptersJsonUrl = await getDownloadURL(jsonSnap.ref);
+        } catch (storageJsonErr) {
+          console.warn('Optional Storage JSON upload skipped:', storageJsonErr);
+        }
+
+        const remainingBytes = estimateJsonUtf8Bytes(bookData);
+        if (remainingBytes > 900000) {
+          alert(
+            `⚠️ Book metadata still exceeds Firestore's 1MB document limit (${Math.round(remainingBytes / 1024)} KB) even after moving chapters to subcollection.\n` +
+            `This usually means a large Cover Image or PDF was embedded as inline base64 data. Please use a Firebase Storage URL instead.`
+          );
+          setLoading(false);
+          return;
+        }
+      }
 
       let targetBookId = editingBook?.id;
 
@@ -204,19 +349,14 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
         targetBookId = newDocRef.id;
       }
 
-      // Also save chapters into a subcollection "chapters" for high-performance mobile streaming
+      // Sync chapters subcollection in fast Firestore writeBatch chunks (required for >1MB books, streaming for all books)
       if (targetBookId && sanitizedChapters.length > 0) {
         try {
-          const chaptersColRef = collection(db, 'books', targetBookId, 'chapters');
-          for (let i = 0; i < sanitizedChapters.length; i++) {
-            const ch = sanitizedChapters[i];
-            await setDoc(doc(chaptersColRef, ch.id || `chapter_${i + 1}`), {
-              order: i + 1,
-              title: ch.title,
-              content: ch.content
-            });
-          }
+          await syncBookChaptersSubcollection(targetBookId, sanitizedChapters);
         } catch (subColErr) {
+          if (mustOffloadChapters) {
+            throw new Error('Saved book metadata, but failed to write chapters subcollection: ' + subColErr.message);
+          }
           console.warn('Could not update chapters subcollection:', subColErr);
         }
       }
@@ -362,7 +502,41 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
           </div>
         </div>
 
+        {(() => {
+          const sampleText = chapters
+            .slice(0, 10)
+            .map(ch => `${ch?.title || ''} ${(Array.isArray(ch?.content) ? ch.content.join(' ') : String(ch?.content || ''))}`)
+            .join('\n');
+          const legacyDetected = detectTextEncoding(sampleText);
+          if (legacyDetected === 'unicode') return null;
+          return (
+            <div style={{ marginBottom: '1.25rem', padding: '0.85rem 1rem', borderRadius: '10px', background: '#eff6ff', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', color: '#1e40af', fontSize: '0.84rem', fontWeight: 600 }}>
+                <AlertTriangle size={18} color="#2563eb" style={{ flexShrink: 0 }} />
+                <span>
+                  Legacy Tamil font text detected (<b>{legacyDetected.toUpperCase()}</b>) in {chapters.length} section(s). No PDF re-upload needed — convert to clean Tamil Unicode right here!
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => handleRepairExistingChapters(legacyDetected)}
+                style={{ fontSize: '0.8rem', padding: '0.45rem 0.9rem', whiteSpace: 'nowrap' }}
+              >
+                <Wrench size={14} /> Convert All to Tamil Unicode
+              </button>
+            </div>
+          );
+        })()}
+
         <form onSubmit={handleSaveBook}>
+          <input
+            ref={jsonFileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleDocumentChange}
+            style={{ display: 'none' }}
+          />
           {activeTab === 'details' && (
             <>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.25rem' }}>
@@ -379,6 +553,9 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
                     onChange={e => setBookForm({ ...bookForm, author: e.target.value })}
                     required
                   >
+                    {bookForm.author && !(authors.length > 0 ? authors.some(a => a.name === bookForm.author) : ['Morgan Housel', 'James Clear', 'Robert Kiyosaki'].includes(bookForm.author)) && (
+                      <option value={bookForm.author}>{bookForm.author}</option>
+                    )}
                     {authors.length > 0 ? (
                       authors.map(a => <option key={a.id} value={a.name}>{a.name}</option>)
                     ) : (
@@ -392,7 +569,7 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '1.25rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '1.15rem' }}>
                 <div className="form-group">
                   <label className="form-label">Category *</label>
                   <select className="form-control" value={bookForm.category} onChange={e => setBookForm({ ...bookForm, category: e.target.value })}>
@@ -401,6 +578,17 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
                     <option>Productivity</option>
                     <option>Fiction</option>
                     <option>Wellness</option>
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label className="form-label">Book Language</label>
+                  <select className="form-control" value={bookForm.language} onChange={e => setBookForm({ ...bookForm, language: e.target.value })}>
+                    <option value="auto">Auto Detect (Tamil / English / Any)</option>
+                    <option value="ta">Tamil (தமிழ்)</option>
+                    <option value="en">English</option>
+                    <option value="ta-en">Tamil + English (Bilingual)</option>
+                    <option value="multilingual">Other Unicode Language</option>
                   </select>
                 </div>
 
@@ -461,27 +649,72 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
                   </div>
                 </div>
 
-                {/* PDF Upload & URL Card */}
-                <div style={{ border: '2px dashed #ff9466', padding: '1.25rem', borderRadius: '10px', background: '#fff7ed' }}>
+                {/* Document / EPUB / PDF Upload & URL Card (no accept filter so macOS never greys out .epub/.docx/.rtf/.json) */}
+                <div
+                  onDragOver={e => e.preventDefault()}
+                  onDrop={e => {
+                    e.preventDefault();
+                    const dropped = e.dataTransfer.files?.[0];
+                    if (dropped) processUploadedFile(dropped);
+                  }}
+                  style={{ border: '2px dashed #ff9466', padding: '1.25rem', borderRadius: '10px', background: '#fff7ed' }}
+                >
                   <div style={{ textAlign: 'center', marginBottom: '0.75rem' }}>
                     <FileText size={32} color="#ea580c" style={{ marginBottom: '0.25rem' }} />
-                    <div style={{ fontSize: '0.85rem', fontWeight: 700, color: '#ea580c' }}>PDF Book File (.pdf)</div>
-                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Upload PDF (Auto-extracts chapters for app)</div>
+                    <div style={{ fontSize: '0.85rem', fontWeight: 700, color: '#ea580c' }}>All Book Documents (.epub, .pdf, .docx, .html, .rtf, .txt, .json)</div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Click or drag &amp; drop any Tamil / English book file (EPUB recommended for mobile)</div>
                   </div>
 
-                  <div className="form-group" style={{ marginBottom: '0.75rem' }}>
-                    <label className="form-label" style={{ fontSize: '0.75rem', color: '#ea580c' }}>Upload PDF File (Max 50MB)</label>
+                  <div className="form-group" style={{ marginBottom: '0.65rem' }}>
+                    <label className="form-label" style={{ fontSize: '0.75rem', color: '#ea580c' }}>Upload Any Book File (Max 50MB)</label>
                     <input
                       type="file"
-                      accept="application/pdf"
-                      onChange={handlePdfChange}
+                      onChange={handleDocumentChange}
                       className="form-control"
                       style={{ fontSize: '0.8rem', background: '#fff' }}
                     />
                   </div>
 
+                  <div className="form-group" style={{ marginBottom: '0.65rem' }}>
+                    <label className="form-label" style={{ fontSize: '0.75rem', color: '#ea580c', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                      <Languages size={13} /> Document Encoding / Tamil Font Mode
+                    </label>
+                    <div style={{ display: 'flex', gap: '0.4rem' }}>
+                      <select
+                        className="form-control"
+                        value={docEncoding}
+                        onChange={e => {
+                          const nextEnc = e.target.value;
+                          setDocEncoding(nextEnc);
+                          if (uploadedDoc) {
+                            runExtraction(uploadedDoc.buffer, uploadedDoc.name, nextEnc);
+                          }
+                        }}
+                        style={{ fontSize: '0.78rem', background: '#fff', flex: 1 }}
+                      >
+                        <option value="auto">Auto Detect (Unicode / Visual Tamil / Legacy)</option>
+                        <option value="unicode">Standard Unicode (UTF-8 / Tamil / English)</option>
+                        <option value="vanavil">Legacy Tamil — Vanavil / STMZH</option>
+                        <option value="bamini">Legacy Tamil — Bamini</option>
+                        <option value="tscii">Legacy Tamil — TSCII</option>
+                        <option value="tab">Legacy Tamil — TAB</option>
+                      </select>
+                      {uploadedDoc && (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          onClick={() => runExtraction(uploadedDoc.buffer, uploadedDoc.name, docEncoding)}
+                          style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', background: '#fff', whiteSpace: 'nowrap' }}
+                          title="Re-extract document with selected encoding"
+                        >
+                          <RefreshCw size={13} /> Re-Extract
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
                   <div className="form-group" style={{ marginBottom: 0 }}>
-                    <label className="form-label" style={{ fontSize: '0.75rem', color: '#ea580c' }}>Or PDF Storage/Doc URL *</label>
+                    <label className="form-label" style={{ fontSize: '0.75rem', color: '#ea580c' }}>Or PDF Storage/Doc URL</label>
                     <input 
                       type="url" 
                       className="form-control" 
@@ -494,17 +727,95 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
                   
                   {extractingPdf ? (
                     <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: '#8b5cf6', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-                      <Loader2 size={14} className="spin" /> Converting PDF text to JSON chapters...
+                      <Loader2 size={14} className="spin" /> Converting document to clean UTF-8 JSON chapters...
                     </div>
-                  ) : pdfFile ? (
-                    <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: '#10b981', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-                      <CheckCircle2 size={14} /> Extracted {chapters.length} chapters from {(pdfFile.size / (1024 * 1024)).toFixed(2)} MB PDF
+                  ) : extractError ? (
+                    <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: '#dc2626', fontWeight: 600, background: '#fef2f2', padding: '0.5rem', borderRadius: '6px', border: '1px solid #fecaca', display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
+                      <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                      <span>{extractError}</span>
+                    </div>
+                  ) : extractionMeta ? (
+                    <div style={{ marginTop: '0.6rem', fontSize: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                      <div style={{ color: '#059669', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                        <CheckCircle2 size={14} />
+                        <span>
+                          Extracted {chapters.length} sections ({extractionMeta.totalParagraphs} paragraphs, {extractionMeta.totalWords} words)
+                        </span>
+                        <span style={{ background: '#d1fae5', color: '#065f46', padding: '0.1rem 0.45rem', borderRadius: '10px', fontSize: '0.7rem' }}>
+                          {extractionMeta.language?.label || 'Unicode'} • {String(extractionMeta.encoding || 'unicode').toUpperCase()}
+                        </span>
+                      </div>
+                      {(extractionMeta.warnings || []).map((w, wIdx) => (
+                        <div key={wIdx} style={{ color: '#b45309', background: '#fef3c7', padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid #fde68a', display: 'flex', alignItems: 'flex-start', gap: '0.35rem', fontWeight: 600 }}>
+                          <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <span>{w}</span>
+                        </div>
+                      ))}
                     </div>
                   ) : bookForm.pdfUrl ? (
                     <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: '#10b981', fontWeight: 600 }}>
                       ✓ Attached PDF URL Active
                     </div>
                   ) : null}
+                </div>
+              </div>
+
+              {/* Dedicated Book JSON Upload Card */}
+              <div style={{ border: '2px dashed #6366f1', padding: '1rem 1.25rem', borderRadius: '10px', background: '#eef2ff', marginBottom: '1.1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+                  <div style={{ width: '40px', height: '40px', borderRadius: '8px', background: '#e0e7ff', color: '#4f46e5', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Code size={20} />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '0.875rem', fontWeight: 700, color: '#3730a3' }}>Upload Book JSON (.json)</div>
+                    <div style={{ fontSize: '0.75rem', color: '#4338ca' }}>
+                      Directly import Tamil, English, or multilingual chapters JSON (supports full book JSON or chapters array)
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => jsonFileInputRef.current?.click()}
+                    style={{ background: '#4f46e5', fontSize: '0.8rem', padding: '0.45rem 0.95rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
+                  >
+                    <Upload size={14} /> Upload JSON File
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    onClick={() => {
+                      const sample = {
+                        title: 'திருக்குறள் (Sample Book)',
+                        author: 'திருவள்ளுவர்',
+                        category: categories[0]?.name || 'Self Help',
+                        language: 'ta',
+                        price: 20,
+                        description: 'Sample Tamil + English UTF-8 JSON template for Bookkaboo.',
+                        chapters: [
+                          {
+                            id: 'chapter_1',
+                            title: 'அதிகாரம் 1: கடவுள் வாழ்த்து',
+                            content: [
+                              'அகர முதல எழுத்தெல்லாம் ஆதி பகவன் முதற்றே உலகு.',
+                              'English or Tamil paragraphs can be placed directly in this array.'
+                            ]
+                          }
+                        ]
+                      };
+                      const blob = new Blob([JSON.stringify(sample, null, 2)], { type: 'application/json;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = 'book_sample_template.json';
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    style={{ background: '#fff', fontSize: '0.78rem', padding: '0.45rem 0.85rem', color: '#4338ca', borderColor: '#c7d2fe' }}
+                  >
+                    <Download size={14} /> Sample JSON
+                  </button>
                 </div>
               </div>
 
@@ -517,14 +828,25 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
 
           {activeTab === 'chapters' && (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)', flexWrap: 'wrap', gap: '0.5rem' }}>
                 <div>
                   <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-dark)' }}>Dynamic Chapter & Paragraph Content</h3>
-                  <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Each paragraph is rendered dynamically in the mobile app, supporting themes, fonts, and Audio TTS.</p>
+                  <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Each paragraph is rendered dynamically in the mobile app, supporting Tamil/English fonts, themes, and Audio TTS.</p>
                 </div>
-                <button type="button" className="btn btn-outline" onClick={handleAddChapter} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.8rem' }}>
-                  <Plus size={14} /> Add Chapter
-                </button>
+                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    onClick={() => handleRepairExistingChapters(docEncoding)}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.78rem', color: '#0369a1', borderColor: '#bae6fd', background: '#f0f9ff' }}
+                    title="Fix broken Tamil spacing, visual-order vowel signs, NFC Unicode, or convert Bamini/TSCII text"
+                  >
+                    <Wrench size={14} /> Fix Tamil / Normalize Text
+                  </button>
+                  <button type="button" className="btn btn-outline" onClick={handleAddChapter} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.8rem' }}>
+                    <Plus size={14} /> Add Chapter
+                  </button>
+                </div>
               </div>
 
               {chapters.map((ch, idx) => (
@@ -765,10 +1087,11 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
                           value={w.word}
                           onChange={e => {
                             const updated = [...bookWords];
-                            updated[wIdx].word = e.target.value.replace(/\s+/g, '').toUpperCase();
+                            const val = e.target.value.replace(/\s+/g, '').normalize('NFC');
+                            updated[wIdx].word = /^[A-Za-z]+$/.test(val) ? val.toUpperCase() : val;
                             setBookWords(updated);
                           }}
-                          placeholder="e.g. THEME"
+                          placeholder="e.g. THEME or தமிழ்"
                           style={{ fontWeight: 800, color: '#4f46e5', fontSize: '0.85rem' }}
                         />
                       </div>
@@ -794,31 +1117,169 @@ export default function AddBookPage({ categories = [], authors = [], editingBook
             </div>
           )}
 
-          {activeTab === 'json' && (
-            <div>
-              <div style={{ background: '#1e293b', color: '#f8fafc', padding: '1rem', borderRadius: '8px', marginBottom: '1rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
-                  <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#38bdf8' }}>Mobile Firestore Document JSON Structure</span>
-                  <span style={{ fontSize: '0.725rem', color: '#94a3b8' }}>Read-only preview</span>
+          {activeTab === 'json' && (() => {
+            const normalizedPreviewChapters = normalizeChaptersArray(chapters, docEncoding);
+            const fullTextForLang = normalizedPreviewChapters.map(ch => `${ch.title} ${ch.content.join(' ')}`).join(' ');
+            const detectedLang = detectBookLanguage(fullTextForLang);
+            const resolvedLangCode = bookForm.language && bookForm.language !== 'auto' ? bookForm.language : detectedLang.code;
+            const previewPayload = {
+              id: editingBook?.id || 'generated_book_id',
+              title: (bookForm.title || 'Untitled Book').normalize('NFC'),
+              author: (bookForm.author || 'Unknown').normalize('NFC'),
+              category: bookForm.category,
+              language: resolvedLangCode,
+              price: Number(bookForm.price),
+              description: (bookForm.description || '').normalize('NFC'),
+              cover: bookForm.cover || 'https://...',
+              pdfUrl: bookForm.pdfUrl || 'https://...',
+              hasTextJson: normalizedPreviewChapters.length > 0,
+              chapters: normalizedPreviewChapters
+            };
+            const jsonString = JSON.stringify(previewPayload, null, 2);
+            const jsonSizeKb = (new TextEncoder().encode(jsonString).length / 1024).toFixed(1);
+
+            return (
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem', background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-dark)' }}>
+                      Language: <span style={{ color: 'var(--primary)' }}>{detectedLang.label} ({resolvedLangCode})</span>
+                    </span>
+                    <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>•</span>
+                    <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                      {normalizedPreviewChapters.length} section(s) • {jsonSizeKb} KB UTF-8
+                    </span>
+                    {Number(jsonSizeKb) > 850 && (
+                      <span style={{ fontSize: '0.72rem', fontWeight: 700, background: '#dbeafe', color: '#1e40af', padding: '0.15rem 0.5rem', borderRadius: '10px' }}>
+                        Auto-saved via subcollection (exceeds 1 MB single-doc limit)
+                      </span>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => jsonFileInputRef.current?.click()}
+                      style={{ background: '#4f46e5', fontSize: '0.76rem', padding: '0.35rem 0.75rem' }}
+                    >
+                      <Upload size={13} /> Upload .json
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      onClick={() => handleRepairExistingChapters(docEncoding)}
+                      style={{ fontSize: '0.76rem', padding: '0.35rem 0.7rem' }}
+                    >
+                      <Wrench size={13} /> Normalize Tamil/Unicode
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(jsonString);
+                        setCopiedJson(true);
+                        setTimeout(() => setCopiedJson(false), 1800);
+                      }}
+                      style={{ fontSize: '0.76rem', padding: '0.35rem 0.7rem' }}
+                    >
+                      {copiedJson ? <Check size={13} color="#10b981" /> : <Copy size={13} />}
+                      {copiedJson ? 'Copied!' : 'Copy JSON'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      onClick={() => {
+                        const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `${(bookForm.title || 'book').replace(/[^\p{L}\p{N}_-]+/gu, '_')}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                      style={{ fontSize: '0.76rem', padding: '0.35rem 0.7rem' }}
+                    >
+                      <Download size={13} /> Download .json
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      onClick={() => {
+                        if (!jsonEditMode) {
+                          setJsonDraft(JSON.stringify(normalizedPreviewChapters, null, 2));
+                          setJsonError('');
+                          setJsonEditMode(true);
+                        } else {
+                          setJsonEditMode(false);
+                          setJsonError('');
+                        }
+                      }}
+                      style={{ fontSize: '0.76rem', padding: '0.35rem 0.7rem', color: jsonEditMode ? '#dc2626' : '#4f46e5' }}
+                    >
+                      {jsonEditMode ? 'Cancel Edit' : 'Edit Chapters JSON'}
+                    </button>
+                  </div>
                 </div>
-                <pre style={{ fontSize: '0.75rem', fontFamily: 'monospace', maxHeight: '350px', overflowY: 'auto', background: '#0f172a', padding: '1rem', borderRadius: '6px', margin: 0 }}>
-                  {JSON.stringify({
-                    id: editingBook?.id || 'generated_book_id',
-                    title: bookForm.title || 'Untitled Book',
-                    author: bookForm.author || 'Unknown',
-                    category: bookForm.category,
-                    price: Number(bookForm.price),
-                    cover: bookForm.cover || 'https://...',
-                    pdfUrl: bookForm.pdfUrl || 'https://...',
-                    chapters: chapters
-                  }, null, 2)}
-                </pre>
+
+                {jsonEditMode ? (
+                  <div style={{ background: '#1e293b', color: '#f8fafc', padding: '1rem', borderRadius: '8px', marginBottom: '1rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+                      <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#38bdf8' }}>Edit / Paste Chapters JSON Array</span>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ fontSize: '0.75rem', padding: '0.3rem 0.85rem' }}
+                        onClick={() => {
+                          try {
+                            const parsed = JSON.parse(jsonDraft);
+                            const arr = Array.isArray(parsed) ? parsed : parsed?.chapters;
+                            if (!Array.isArray(arr) || arr.length === 0) {
+                              setJsonError('JSON must be a non-empty chapters array (or object with "chapters" array).');
+                              return;
+                            }
+                            const cleaned = normalizeChaptersArray(arr, 'unicode');
+                            setChapters(cleaned);
+                            setJsonError('');
+                            setJsonEditMode(false);
+                          } catch (err) {
+                            setJsonError('Invalid JSON syntax: ' + err.message);
+                          }
+                        }}
+                      >
+                        Apply & Validate JSON
+                      </button>
+                    </div>
+                    {jsonError && (
+                      <div style={{ background: '#7f1d1d', color: '#fecaca', padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.78rem', marginBottom: '0.5rem' }}>
+                        {jsonError}
+                      </div>
+                    )}
+                    <textarea
+                      value={jsonDraft}
+                      onChange={e => setJsonDraft(e.target.value)}
+                      rows={16}
+                      style={{ width: '100%', fontFamily: 'monospace', fontSize: '0.78rem', background: '#0f172a', color: '#f8fafc', border: '1px solid #334155', borderRadius: '6px', padding: '0.85rem', lineHeight: 1.5 }}
+                    />
+                  </div>
+                ) : (
+                  <div style={{ background: '#1e293b', color: '#f8fafc', padding: '1rem', borderRadius: '8px', marginBottom: '1rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+                      <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#38bdf8' }}>Mobile Firestore Document JSON Structure (UTF-8)</span>
+                      <span style={{ fontSize: '0.725rem', color: '#94a3b8' }}>Valid UTF-8 Unicode • Ready for Mobile Reader</span>
+                    </div>
+                    <pre style={{ fontSize: '0.75rem', fontFamily: 'monospace', maxHeight: '380px', overflowY: 'auto', background: '#0f172a', padding: '1rem', borderRadius: '6px', margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                      {jsonString}
+                    </pre>
+                  </div>
+                )}
+
+                <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                  💡 <b>Mobile App Integration:</b> The mobile React Native app fetches this `chapters` JSON array (with `language: "{resolvedLangCode}"`) from Firestore. Inside `reader.tsx`, FlashList iterates over `chapters[currentChapterIndex].content` to render paragraph cards dynamically with customizable fonts, themes, and `expo-speech` Audio Reader!
+                </p>
               </div>
-              <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                💡 <b>Mobile App Integration:</b> The mobile React Native app fetches this `chapters` JSON array from Firestore. Inside `reader.tsx`, FlashList iterates over `chapters[currentChapterIndex].content` to render paragraph cards dynamically with customizable fonts, themes, and `expo-speech` Audio Reader!
-              </p>
-            </div>
-          )}
+            );
+          })()}
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '1rem', marginTop: '1.5rem', paddingTop: '1rem', borderTop: '1px solid var(--border-color)' }}>
             <button type="button" className="btn btn-outline" onClick={() => navigate('/books')}>Cancel</button>

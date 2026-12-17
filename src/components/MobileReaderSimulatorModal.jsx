@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
-import { Smartphone, Type, ChevronLeft, ChevronRight, X, Play, Pause, Bookmark, Sparkles } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Smartphone, Type, ChevronLeft, ChevronRight, X, Play, Pause, Bookmark, Loader2 } from 'lucide-react';
+import { fetchBookChapters } from '../utils/chapterStorage';
 
 export default function MobileReaderSimulatorModal({ book, onClose }) {
   if (!book) return null;
 
-  const chapters = book.chapters && book.chapters.length > 0 ? book.chapters : [
+  const fallbackChapters = [
     {
       id: 'ch_1',
       title: 'Page 1',
@@ -20,6 +21,40 @@ export default function MobileReaderSimulatorModal({ book, onClose }) {
   const [fontSize, setFontSize] = useState(16);
   const [theme, setTheme] = useState('sepia'); // 'light' | 'dark' | 'sepia'
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+
+  const [chapters, setChapters] = useState(() =>
+    book.chapters && book.chapters.length > 0 ? book.chapters : fallbackChapters
+  );
+  const [loadingChapters, setLoadingChapters] = useState(
+    () => (!book.chapters || book.chapters.length === 0) && Boolean(book.id && (book.chaptersStoredInSubcollection || book.totalChapters > 0))
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (book.chapters && book.chapters.length > 0) {
+      setChapters(book.chapters);
+      setLoadingChapters(false);
+    } else if (book.id && (book.chaptersStoredInSubcollection || book.totalChapters > 0)) {
+      setLoadingChapters(true);
+      fetchBookChapters(book)
+        .then(loaded => {
+          if (!cancelled && loaded.length > 0) {
+            setChapters(loaded);
+          }
+        })
+        .catch(err => console.warn('Failed to fetch book chapters:', err))
+        .finally(() => {
+          if (!cancelled) setLoadingChapters(false);
+        });
+    } else {
+      setChapters(fallbackChapters);
+      setLoadingChapters(false);
+    }
+    setCurrentChapterIdx(0);
+    return () => {
+      cancelled = true;
+    };
+  }, [book]);
 
   const currentChapter = chapters[currentChapterIdx] || chapters[0];
 
@@ -39,8 +74,9 @@ export default function MobileReaderSimulatorModal({ book, onClose }) {
         window.speechSynthesis.cancel();
         setIsPlayingAudio(false);
       } else {
-        const fullText = (currentChapter.content || []).join('. ');
+        const fullText = `${currentChapter.title || ''}. ${(currentChapter.content || []).join('. ')}`;
         const utterance = new SpeechSynthesisUtterance(fullText);
+        utterance.lang = book.language === 'ta' || /[\u0B80-\u0BFF]/.test(fullText) ? 'ta-IN' : 'en-US';
         utterance.onend = () => setIsPlayingAudio(false);
         utterance.onerror = () => setIsPlayingAudio(false);
         window.speechSynthesis.speak(utterance);
@@ -269,36 +305,45 @@ export default function MobileReaderSimulatorModal({ book, onClose }) {
 
             {/* Book Content Scroll View */}
             <div style={{ flex: 1, padding: '20px 18px', overflowY: 'auto', lineHeight: '1.75' }}>
-              <h3 style={{ fontSize: `${fontSize + 3}px`, fontWeight: 800, marginBottom: '16px', borderBottom: `2px solid ${activeTheme.border}`, paddingBottom: '10px' }}>
-                {currentChapter.title}
-              </h3>
-
-              {Array.isArray(currentChapter.content) ? (
-                currentChapter.content.map((pText, pIdx) => (
-                  <p
-                    key={pIdx}
-                    style={{
-                      fontSize: `${fontSize}px`,
-                      marginBottom: '16px',
-                      textAlign: 'justify'
-                    }}
-                  >
-                    {pText}
-                  </p>
-                ))
+              {loadingChapters ? (
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: '0.75rem', opacity: 0.8 }}>
+                  <Loader2 size={26} className="spin" />
+                  <span style={{ fontSize: '0.85rem', fontWeight: 600 }}>Loading {book.totalChapters || ''} pages from subcollection...</span>
+                </div>
               ) : (
-                <p style={{ fontSize: `${fontSize}px` }}>{String(currentChapter.content || '')}</p>
+                <>
+                  <h3 style={{ fontSize: `${fontSize + 3}px`, fontWeight: 800, marginBottom: '16px', borderBottom: `2px solid ${activeTheme.border}`, paddingBottom: '10px' }}>
+                    {currentChapter.title}
+                  </h3>
+
+                  {Array.isArray(currentChapter.content) ? (
+                    currentChapter.content.map((pText, pIdx) => (
+                      <p
+                        key={pIdx}
+                        style={{
+                          fontSize: `${fontSize}px`,
+                          marginBottom: '16px',
+                          textAlign: 'justify'
+                        }}
+                      >
+                        {pText}
+                      </p>
+                    ))
+                  ) : (
+                    <p style={{ fontSize: `${fontSize}px` }}>{String(currentChapter.content || '')}</p>
+                  )}
+                </>
               )}
             </div>
 
-            {/* Bottom Navigation Bar */}
+              {/* Bottom Navigation Bar */}
             <div style={{
               padding: '12px 18px 24px 18px',
               background: activeTheme.headerBg,
               borderTop: `1px solid ${activeTheme.border}`,
               display: 'flex',
               alignItems: 'center',
-              justify: 'space-between'
+              justifyContent: 'space-between'
             }}>
               <button
                 disabled={currentChapterIdx === 0}

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { BookPlus, Edit2, Trash2, Eye, FileText, Filter, Smartphone, Star, Search, X } from 'lucide-react';
+import { BookPlus, Edit2, Trash2, Eye, FileText, Filter, Smartphone, Star, Search, X, Code } from 'lucide-react';
 import MobileReaderSimulatorModal from '../components/MobileReaderSimulatorModal';
 
 export default function BooksPage({ books = [], categories = [], reviews = [], selectedCategoryFilter, setSelectedCategoryFilter, onEditBook, onDeleteBook }) {
@@ -91,6 +91,9 @@ export default function BooksPage({ books = [], categories = [], reviews = [], s
               </select>
             </div>
 
+            <button className="btn btn-outline" onClick={() => { onEditBook(null); navigate('/books/add?tab=json'); }} style={{ color: '#4f46e5', borderColor: '#c7d2fe', background: '#eef2ff' }}>
+              <Code size={16} /> Upload JSON
+            </button>
             <button className="btn btn-primary" onClick={() => { onEditBook(null); navigate('/books/add'); }}>
               <BookPlus size={16} /> + Add Book
             </button>
@@ -144,13 +147,13 @@ export default function BooksPage({ books = [], categories = [], reviews = [], s
                       </td>
                     <td>
                       <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
-                        {b.chapters && b.chapters.length > 0 ? (
+                        {(b.chapters && b.chapters.length > 0) || b.chaptersStoredInSubcollection || b.totalChapters > 0 ? (
                           <button
                             onClick={() => setSimulatingBook(b)}
                             style={{ border: 'none', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', color: '#8b5cf6', fontWeight: 700, fontSize: '0.775rem', background: '#f3e8ff', padding: '0.25rem 0.6rem', borderRadius: '20px' }}
                             title="Preview App Mobile Reader"
                           >
-                            <Smartphone size={13} /> Mobile Reader ({b.chapters.length} Chs)
+                            <Smartphone size={13} /> Mobile Reader ({(b.chapters && b.chapters.length > 0) ? b.chapters.length : b.totalChapters} Chs)
                           </button>
                         ) : null}
                         {b.pdfUrl ? (

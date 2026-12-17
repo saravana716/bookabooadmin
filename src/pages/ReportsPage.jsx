@@ -102,7 +102,7 @@ export default function ReportsPage({ books = [], usersList = [], downloads = []
       b.category || '',
       b.price || 0,
       b.reads || 0,
-      Array.isArray(b.chapters) ? b.chapters.length : 0,
+      (Array.isArray(b.chapters) && b.chapters.length > 0) ? b.chapters.length : (b.totalChapters || 0),
       formatDate(b.createdAt)
     ]);
 

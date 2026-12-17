@@ -336,38 +336,92 @@ const GENERAL_QUIZ_POOL = [
   }
 ];
 
-/**
- * Scramble word letters ensuring it does not equal the original word.
- */
-export function scrambleWord(word) {
-  if (!word || word.length <= 1) return word;
-  const letters = word.split('');
-  for (let i = letters.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [letters[i], letters[j]] = [letters[j], letters[i]];
+const TAMIL_STOPWORDS = new Set([
+  'மற்றும்', 'அல்லது', 'என்று', 'எனவும்', 'இந்த', 'அந்த', 'இது', 'அது',
+  'உள்ள', 'என்ற', 'கொண்டு', 'பற்றி', 'போன்ற', 'ஆனால்', 'எனவே', 'மேலும்',
+  'இதில்', 'அதில்', 'என்பது', 'ஆகும்', 'இருந்து', 'வரும்', 'செய்து', 'கொண்ட'
+]);
+
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter('ta', { granularity: 'grapheme' })
+    : null;
+
+function splitGraphemes(str) {
+  if (!str) return [];
+  if (graphemeSegmenter) {
+    return Array.from(graphemeSegmenter.segment(str), s => s.segment);
   }
-  const result = letters.join('');
-  return result === word ? scrambleWord(word) : result;
+  return Array.from(str);
 }
 
 /**
- * Extracts potential interesting words directly from book text/chapters if provided.
+ * Scramble word letters/graphemes ensuring it does not equal the original word.
+ * Uses Intl.Segmenter so Tamil combining vowel signs stay attached to their consonants.
+ */
+export function scrambleWord(word) {
+  if (!word) return word;
+  const letters = splitGraphemes(word);
+  if (letters.length <= 1 || new Set(letters).size <= 1) return word;
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const copy = [...letters];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    const result = copy.join('');
+    if (result !== word) return result;
+  }
+  return letters.reverse().join('');
+}
+
+/**
+ * Extracts potential interesting words directly from book text/chapters (supports Tamil & English).
  */
 function extractWordsFromText(text, existingSet) {
   if (!text || typeof text !== 'string') return [];
-  // Find clean English uppercase words between 4 and 10 characters long
+
+  const tamilCount = (text.match(/[\u0B80-\u0BFF]/g) || []).length;
+  const latinCount = (text.match(/[A-Za-z]/g) || []).length;
+  const candidates = [];
+  const seen = new Set();
+
+  if (tamilCount >= latinCount && tamilCount > 10) {
+    const rawTamilWords = text.match(/[\u0B80-\u0BFF]+/g) || [];
+    for (const raw of rawTamilWords) {
+      const clean = raw.normalize('NFC');
+      const gLen = splitGraphemes(clean).length;
+      if (
+        gLen >= 3 &&
+        gLen <= 7 &&
+        !TAMIL_STOPWORDS.has(clean) &&
+        !existingSet.has(clean) &&
+        !seen.has(clean)
+      ) {
+        seen.add(clean);
+        candidates.push({
+          word: clean,
+          clue: 'நூலின் பக்கங்களிலிருந்து எடுக்கப்பட்ட முக்கியத் தமிழ்ச் சொல்'
+        });
+        if (candidates.length >= 15) break;
+      }
+    }
+    if (candidates.length > 0) return candidates;
+  }
+
+  // English / Latin word extraction
   const rawWords = text
     .toUpperCase()
     .replace(/[^A-Z\s]/g, ' ')
     .split(/\s+/)
     .filter(w => w.length >= 4 && w.length <= 10);
 
-  const candidates = [];
-  const seen = new Set();
   const commonStopwords = new Set([
     'THIS', 'THAT', 'WITH', 'FROM', 'HAVE', 'THEY', 'THEIR', 'BEEN', 'WERE', 'WHAT',
     'WHEN', 'WHERE', 'WHICH', 'THERE', 'WOULD', 'COULD', 'SHOULD', 'ABOUT', 'THESE',
-    'THOSE', 'OTHER', 'INTO', 'SOME', 'MORE', 'ONLY', 'JUST', 'OVER', 'SUCH', 'THAN'
+    'THOSE', 'OTHER', 'INTO', 'SOME', 'MORE', 'ONLY', 'JUST', 'OVER', 'SUCH', 'THAN',
+    'BOOK', 'PAGE', 'COVER', 'ARTWORK', 'TITLE'
   ]);
 
   for (const w of rawWords) {
@@ -394,11 +448,12 @@ function extractWordsFromText(text, existingSet) {
  * @param {number} count - Number of fresh puzzles to generate.
  */
 export function generateAutoWords(existingWords = [], bookText = '', count = 4) {
-  // Normalize existing words into a Set of uppercase strings
+  // Normalize existing words into a Set (preserving Unicode letters cleanly)
   const existingSet = new Set(
     (existingWords || []).map(w => {
       const raw = typeof w === 'string' ? w : (w?.word || '');
-      return raw.replace(/\s+/g, '').toUpperCase().trim();
+      const trimmed = raw.replace(/\s+/g, '').trim().normalize('NFC');
+      return /^[A-Za-z]+$/.test(trimmed) ? trimmed.toUpperCase() : trimmed;
     }).filter(Boolean)
   );
 
@@ -406,25 +461,28 @@ export function generateAutoWords(existingWords = [], bookText = '', count = 4) 
   const bookCandidates = extractWordsFromText(bookText, existingSet);
 
   // Combine book words with the expanded curated vocabulary pool
-  const candidatePool = [...bookCandidates, ...EXPANDED_WORD_POOL].filter(
-    item => !existingSet.has(item.word.toUpperCase())
-  );
+  const candidatePool = [...bookCandidates, ...EXPANDED_WORD_POOL].filter(item => {
+    const key = /^[A-Za-z]+$/.test(item.word) ? item.word.toUpperCase() : item.word.normalize('NFC');
+    return !existingSet.has(key);
+  });
 
   // Fallback to full pool if completely exhausted
   const poolToUse = candidatePool.length > 0 ? candidatePool : EXPANDED_WORD_POOL;
 
-  // Shuffle using Fisher-Yates
-  const shuffled = [...poolToUse];
-  for (let i = shuffled.length - 1; i > 0; i--) {
+  // Prioritize extracted book candidates first, then shuffled curated pool
+  const shuffledCurated = poolToUse.filter(p => !bookCandidates.includes(p));
+  for (let i = shuffledCurated.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    [shuffledCurated[i], shuffledCurated[j]] = [shuffledCurated[j], shuffledCurated[i]];
   }
+  const orderedPool = [...bookCandidates, ...shuffledCurated];
 
   const selected = [];
   const newlyPicked = new Set();
 
-  for (const item of shuffled) {
-    const w = item.word.replace(/\s+/g, '').toUpperCase();
+  for (const item of orderedPool) {
+    const rawWord = item.word.replace(/\s+/g, '').normalize('NFC');
+    const w = /^[A-Za-z]+$/.test(rawWord) ? rawWord.toUpperCase() : rawWord;
     if (!existingSet.has(w) && !newlyPicked.has(w)) {
       newlyPicked.add(w);
       selected.push({
@@ -458,53 +516,96 @@ export function generateAutoQuiz(existingQuizzes = [], bookTitle = '', author = 
   );
 
   const result = [];
+  const isTamilBook = /[\u0B80-\u0BFF]/.test(`${bookTitle} ${chapterText}`);
 
   // Book-specific custom questions if title and author exist
   if (bookTitle && author) {
     const bookTitleClean = bookTitle.trim();
     const authorClean = author.trim();
 
-    const bookSpecificCandidates = [
-      {
-        question: `Who is the author of '${bookTitleClean}'?`,
-        options: [authorClean, "Malcolm Gladwell", "Dale Carnegie", "Simon Sinek"],
-        correctAnswer: authorClean,
-        category: "Book Knowledge"
-      },
-      {
-        question: `What primary subject is explored in '${bookTitleClean}'?`,
-        options: [
-          "Core strategic lessons, mindset, and personal mastery",
-          "Advanced medieval deep ocean navigation",
-          "Antique steam locomotive restoration",
-          "Ancient botanical taxonomy"
-        ],
-        correctAnswer: "Core strategic lessons, mindset, and personal mastery",
-        category: "Book Knowledge"
-      },
-      {
-        question: `Which key benefit does a reader gain from reading '${bookTitleClean}'?`,
-        options: [
-          "Practical insights and actionable perspectives",
-          "Instructions for rocket propellant testing",
-          "Deep sea scuba diving certification",
-          "Cataloging prehistoric fossils"
-        ],
-        correctAnswer: "Practical insights and actionable perspectives",
-        category: "Book Knowledge"
-      },
-      {
-        question: `What writing style does ${authorClean} utilize in '${bookTitleClean}'?`,
-        options: [
-          "Engaging, informative narrative with structured lessons",
-          "Cryptic symbolic poetic stanzas",
-          "Technical mathematical proofs with zero explanations",
-          "Ancient Greek theatrical dialogues"
-        ],
-        correctAnswer: "Engaging, informative narrative with structured lessons",
-        category: "Book Knowledge"
-      }
-    ];
+    const bookSpecificCandidates = isTamilBook
+      ? [
+          {
+            question: `'${bookTitleClean}' என்ற நூலின் ஆசிரியர் யார்?`,
+            options: [authorClean, "திருவள்ளுவர்", "பாரதியார்", "கல்கி கிருஷ்ணமூர்த்தி"],
+            correctAnswer: authorClean,
+            category: "Book Knowledge"
+          },
+          {
+            question: `'${bookTitleClean}' நூல் வாசகர்களுக்கு எதை வழங்குகிறது?`,
+            options: [
+              "வாழ்க்கைச் சிந்தனைகள், அறிவு மற்றும் ஆழமான புரிதல்",
+              "கடல் வழிப் போக்குவரத்து விதிகள் மட்டும்",
+              "கணினி வன்பொருள் பழுதுபார்க்கும் முறைகள்",
+              "பண்டைய எகிப்திய கட்டிடக்கலை வரைபடங்கள்"
+            ],
+            correctAnswer: "வாழ்க்கைச் சிந்தனைகள், அறிவு மற்றும் ஆழமான புரிதல்",
+            category: "Book Knowledge"
+          },
+          {
+            question: `'${bookTitleClean}' நூலைப் படிப்பதன் முக்கியப் பயன் என்ன?`,
+            options: [
+              "நடைமுறைப் பாடங்களும் தெளிவான சிந்தனையும்",
+              "ராக்கெட் எரிபொருள் தயாரிப்பு முறை",
+              "ஆழ்கடல் நீச்சல் பயிற்சி சான்றிதழ்",
+              "தொல்லியல் புதைபடிவங்களின் பட்டியல்"
+            ],
+            correctAnswer: "நடைமுறைப் பாடங்களும் தெளிவான சிந்தனையும்",
+            category: "Book Knowledge"
+          },
+          {
+            question: `'${bookTitleClean}' நூலில் ${authorClean} கையாளும் எழுத்து நடை எது?`,
+            options: [
+              "தெளிவான, சுவாரசியமான மற்றும் கருத்துச் செறிவுள்ள நடை",
+              "விளக்கமில்லாத கணிதச் சமன்பாடுகள் மட்டுமே",
+              "புரியாத குறியீட்டுச் சொற்கள் மட்டுமே",
+              "வெறும் எண்களின் அட்டவணை"
+            ],
+            correctAnswer: "தெளிவான, சுவாரசியமான மற்றும் கருத்துச் செறிவுள்ள நடை",
+            category: "Book Knowledge"
+          }
+        ]
+      : [
+          {
+            question: `Who is the author of '${bookTitleClean}'?`,
+            options: [authorClean, "Malcolm Gladwell", "Dale Carnegie", "Simon Sinek"],
+            correctAnswer: authorClean,
+            category: "Book Knowledge"
+          },
+          {
+            question: `What primary subject is explored in '${bookTitleClean}'?`,
+            options: [
+              "Core strategic lessons, mindset, and personal mastery",
+              "Advanced medieval deep ocean navigation",
+              "Antique steam locomotive restoration",
+              "Ancient botanical taxonomy"
+            ],
+            correctAnswer: "Core strategic lessons, mindset, and personal mastery",
+            category: "Book Knowledge"
+          },
+          {
+            question: `Which key benefit does a reader gain from reading '${bookTitleClean}'?`,
+            options: [
+              "Practical insights and actionable perspectives",
+              "Instructions for rocket propellant testing",
+              "Deep sea scuba diving certification",
+              "Cataloging prehistoric fossils"
+            ],
+            correctAnswer: "Practical insights and actionable perspectives",
+            category: "Book Knowledge"
+          },
+          {
+            question: `What writing style does ${authorClean} utilize in '${bookTitleClean}'?`,
+            options: [
+              "Engaging, informative narrative with structured lessons",
+              "Cryptic symbolic poetic stanzas",
+              "Technical mathematical proofs with zero explanations",
+              "Ancient Greek theatrical dialogues"
+            ],
+            correctAnswer: "Engaging, informative narrative with structured lessons",
+            category: "Book Knowledge"
+          }
+        ];
 
     for (const cand of bookSpecificCandidates) {
       const qNorm = cand.question.toLowerCase().trim();
